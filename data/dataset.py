@@ -3,6 +3,7 @@ import cv2
 import torch
 import numpy as np
 from torch.utils.data import Dataset
+import albumentations as A
 
 
 class RealDataset(Dataset):
@@ -17,6 +18,20 @@ class RealDataset(Dataset):
         if not os.path.exists(self.dir_A):
             raise FileNotFoundError(f"找不到数据目录: {self.dir_A}")
         self.image_files = [f for f in os.listdir(self.dir_A) if f.endswith(('.png', '.jpg', '.tif'))]
+
+        # 引入 Albumentations 强数据增强 (针对多时相图像的联合增强)
+        if self.mode == 'train':
+            self.spatial_transform = A.Compose([
+                A.HorizontalFlip(p=0.5),
+                A.VerticalFlip(p=0.5),
+                A.RandomRotate90(p=0.5),
+                A.ShiftScaleRotate(shift_limit=0.0625, scale_limit=0.2, rotate_limit=45, p=0.5)
+            ], additional_targets={'image0': 'image'})
+
+            self.color_transform = A.Compose([
+                A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1, p=0.7),
+                A.RandomBrightnessContrast(p=0.5)
+            ])
 
     def _safe_read_image(self, path):
         if not os.path.exists(path): raise FileNotFoundError(f"找不到文件: {path}")
@@ -33,7 +48,6 @@ class RealDataset(Dataset):
         return len(self.image_files)
 
     def __getitem__(self, idx):
-        # 强制正样本采样逻辑 (仅训练时)
         max_attempts = 10
         for _ in range(max_attempts):
             name = self.image_files[idx]
@@ -48,7 +62,7 @@ class RealDataset(Dataset):
             h, w = img_A.shape[:2]
             crop_size = self.target_size
 
-            # 统一裁剪逻辑
+            # 裁剪或填充
             if h > crop_size or w > crop_size:
                 top = np.random.randint(0, max(1, h - crop_size + 1))
                 left = np.random.randint(0, max(1, w - crop_size + 1))
@@ -62,15 +76,19 @@ class RealDataset(Dataset):
                 img_B = cv2.copyMakeBorder(img_B, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT)
                 label = cv2.copyMakeBorder(label, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=0)
 
-            # 校验是否包含变化像素 (仅在训练模式下强制采样)
-            # 如果包含变化，或者尝试次数用尽，则跳出循环
+            # 数据增强
+            if self.mode == 'train':
+                # 联合空间变换
+                augmented = self.spatial_transform(image=img_A, image0=img_B, mask=label)
+                img_A, img_B, label = augmented['image'], augmented['image0'], augmented['mask']
+                # 独立色彩变换 (模拟不同时间的光照差异)
+                img_A = self.color_transform(image=img_A)['image']
+                img_B = self.color_transform(image=img_B)['image']
+
             if self.mode != 'train' or np.sum(label) > 10:
                 break
-
-            # 如果是全背景切片，随机换一张图重新尝试
             idx = np.random.randint(0, len(self.image_files))
 
-        # 转换为 Tensor
         img_A = torch.from_numpy(img_A.transpose(2, 0, 1)).float() / 255.0
         img_B = torch.from_numpy(img_B.transpose(2, 0, 1)).float() / 255.0
         label = torch.from_numpy(label).unsqueeze(0).float()

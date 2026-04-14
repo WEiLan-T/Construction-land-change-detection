@@ -8,23 +8,21 @@ from tqdm import tqdm
 
 from configs.config import SystemConfig
 from data.dataset import RealDataset
-# 修复：导入正确的类名
-from models.networks import SimpleResSiamUNet
-from models.losses import SimpleRobustLoss
+# 导入升级后的架构与损失函数
+from models.networks import SiamAttentionUNet
+from models.losses import HybridFocalDiceLoss
 from utils.metrics import calculate_metrics, plot_training_curves
-
 
 def train_model():
     cfg = SystemConfig(modality='opt')
     cfg.print_status()
 
-    BATCH_SIZE = 4
-    ACCUMULATION_STEPS = 8
+    BATCH_SIZE = 8
+    ACCUMULATION_STEPS = 4
     EPOCHS = 100
     MAX_LR = 5e-4
     SAVE_DIR = "weights"
 
-    # 提醒：如果你使用 SpaceNet 7，请务必修改此处的路径
     BASE_DATA_DIR = os.path.abspath(os.path.join(os.getcwd(), "dataset", "LEVIR-CD"))
     os.makedirs(SAVE_DIR, exist_ok=True)
 
@@ -38,18 +36,22 @@ def train_model():
                             num_workers=cfg.num_workers, pin_memory=cfg.pin_memory,
                             prefetch_factor=cfg.prefetch_factor)
 
-    # 修复：实例化正确的网络模型
-    model = SimpleResSiamUNet(in_channels=cfg.get_in_channels()).to(cfg.device)
+    # 实例化新的混合网络
+    model = SiamAttentionUNet(in_channels=cfg.get_in_channels()).to(cfg.device)
 
+    # 预训练权重兼容加载
     pretrained_path = os.path.join(SAVE_DIR, "pretrained_encoder.pth")
     if os.path.exists(pretrained_path):
-        model.load_state_dict(torch.load(pretrained_path), strict=False)
-        print("✅ 成功加载差异感知自监督预训练编码器权重！")
+        try:
+            model.load_state_dict(torch.load(pretrained_path), strict=False)
+            print("✅ 成功加载差异感知自监督预训练编码器权重！")
+        except:
+            print("⚠️ 预训练权重结构不匹配，将从头开始训练。")
 
     ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(0.999))
 
-    # 修复：实例化正确的损失函数
-    criterion = SimpleRobustLoss(pos_weight_val=8.0).to(cfg.device)
+    # 实例化新的混合损失函数
+    criterion = HybridFocalDiceLoss(pos_weight_val=2.0).to(cfg.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=MAX_LR, weight_decay=1e-2)
 
     total_steps = (len(train_loader) // ACCUMULATION_STEPS + (
@@ -61,7 +63,7 @@ def train_model():
     scaler = GradScaler()
 
     best_val_f1 = 0.0
-    early_stop_patience = 15
+    early_stop_patience = 20
     patience_counter = 0
     history = {'t_loss': [], 'v_loss': [], 'v_iou': [], 'v_f1': [], 'v_prec': [], 'v_rec': []}
 
@@ -72,15 +74,12 @@ def train_model():
         optimizer.zero_grad()
 
         for i, batch in enumerate(pbar_train):
-            t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(
-                cfg.device)
+            t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(cfg.device)
 
-            # 深层监督标签，采用 nearest 保证插值后依然是 0/1 二值分布
             labels_d2 = F.interpolate(labels, scale_factor=0.5, mode='nearest')
             labels_d3 = F.interpolate(labels, scale_factor=0.25, mode='nearest')
 
             with autocast(device_type='cuda' if 'cuda' in cfg.device else 'cpu', dtype=torch.float16):
-                # 训练模式下输出三个尺度
                 preds1, preds2, preds3 = model(t1, t2)
                 loss = (criterion(preds1, labels) +
                         0.5 * criterion(preds2, labels_d2) +
@@ -100,7 +99,6 @@ def train_model():
 
                 ema_model.update_parameters(model)
 
-                # BN 统计量零开销同步
                 model_state = model.state_dict()
                 ema_state = ema_model.module.state_dict()
                 for key in model_state:
@@ -113,10 +111,8 @@ def train_model():
 
         with torch.no_grad():
             for batch in tqdm(val_loader, desc=f"Epoch [{epoch + 1}/{EPOCHS}] Val  "):
-                t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(
-                    cfg.device)
+                t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(cfg.device)
                 with autocast(device_type='cuda' if 'cuda' in cfg.device else 'cpu', dtype=torch.float16):
-                    # 评估模式下仅输出最终尺度
                     preds = ema_model(t1, t2)
                     v_loss = criterion(preds, labels)
                     iou, prec, rec, f1 = calculate_metrics(preds, labels)
@@ -138,8 +134,7 @@ def train_model():
         history['v_prec'].append(val_metrics['prec'] / v_len)
         history['v_rec'].append(val_metrics['rec'] / v_len)
 
-        print(
-            f"📊 Val Loss: {avg_v_loss:.4f} | Val F1: {avg_v_f1:.4f} | Prec: {val_metrics['prec'] / v_len:.4f} | Rec: {val_metrics['rec'] / v_len:.4f}")
+        print(f"📊 Val Loss: {avg_v_loss:.4f} | Val F1: {avg_v_f1:.4f} | Prec: {val_metrics['prec'] / v_len:.4f} | Rec: {val_metrics['rec'] / v_len:.4f}")
 
         if avg_v_f1 > best_val_f1:
             best_val_f1 = avg_v_f1
@@ -155,7 +150,6 @@ def train_model():
 
     plot_training_curves(history['t_loss'], history['v_loss'], history['v_iou'],
                          history['v_f1'], history['v_prec'], history['v_rec'], SAVE_DIR)
-
 
 if __name__ == "__main__":
     train_model()
