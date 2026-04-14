@@ -17,8 +17,8 @@ def train_model():
     cfg = SystemConfig(modality='opt')
     cfg.print_status()
 
-    BATCH_SIZE = 8
-    ACCUMULATION_STEPS = 4
+    BATCH_SIZE = 4
+    ACCUMULATION_STEPS = 8
     EPOCHS = 100
     MAX_LR = 5e-4
     SAVE_DIR = "weights"

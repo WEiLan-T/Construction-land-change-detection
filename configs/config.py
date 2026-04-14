@@ -10,7 +10,7 @@ class SystemConfig:
     modality: str = 'opt'
 
     # 👇 新增：榨干 I5-14600K 和 64G 内存的极限性能参数
-    num_workers: int = 8  # 开启 8 个子进程并行读取图片 (极速拉满)
+    num_workers: int = 4 # 开启 8 个子进程并行读取图片 (极速拉满)
     pin_memory: bool = True  # 开启锁页内存，让数据从内存到 GPU 显存的传输零延迟
     prefetch_factor: int = 2  # 每个 worker 预取 2 个 batch
 
