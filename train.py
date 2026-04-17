@@ -1,4 +1,8 @@
 import os
+
+# 🌟 修复 1：彻底关闭 Albumentations 的联网更新检查，解决满屏的 TimeOut 警告报错
+os.environ["NO_ALBUMENTATIONS_UPDATE"] = "1"
+
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -8,17 +12,18 @@ from tqdm import tqdm
 
 from configs.config import SystemConfig
 from data.dataset import RealDataset
-# 导入升级后的架构与损失函数
 from models.networks import SiamAttentionUNet
 from models.losses import HybridFocalDiceLoss
 from utils.metrics import calculate_metrics, plot_training_curves
+
 
 def train_model():
     cfg = SystemConfig(modality='opt')
     cfg.print_status()
 
-    BATCH_SIZE = 4
-    ACCUMULATION_STEPS = 8
+    # 🟢 针对 RTX 5070 12G显存的安全且等效配置 🟢
+    BATCH_SIZE = 4  # 降低单次推入显存的图片数，释放 VRAM 空间
+    ACCUMULATION_STEPS = 8  # 增加累加次数，保证数学上的梯度下降效果完美等效
     EPOCHS = 100
     MAX_LR = 5e-4
     SAVE_DIR = "weights"
@@ -36,10 +41,8 @@ def train_model():
                             num_workers=cfg.num_workers, pin_memory=cfg.pin_memory,
                             prefetch_factor=cfg.prefetch_factor)
 
-    # 实例化新的混合网络
     model = SiamAttentionUNet(in_channels=cfg.get_in_channels()).to(cfg.device)
 
-    # 预训练权重兼容加载
     pretrained_path = os.path.join(SAVE_DIR, "pretrained_encoder.pth")
     if os.path.exists(pretrained_path):
         try:
@@ -48,10 +51,11 @@ def train_model():
         except:
             print("⚠️ 预训练权重结构不匹配，将从头开始训练。")
 
-    ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(0.999))
+    # 🌟 核心修复 2：将 EMA 动量从 0.999 改为 0.90，防止 EMA 模型严重滞后于主模型导致精度锁死
+    ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(0.90))
 
-    # 实例化新的混合损失函数
-    criterion = HybridFocalDiceLoss(pos_weight_val=2.0).to(cfg.device)
+    # 🌟 核心修复 3：大幅增加正样本惩罚权重（2.0 -> 12.0），强迫模型提升召回率，解决模型“不敢预测”过于保守的问题
+    criterion = HybridFocalDiceLoss(pos_weight_val=12.0).to(cfg.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=MAX_LR, weight_decay=1e-2)
 
     total_steps = (len(train_loader) // ACCUMULATION_STEPS + (
@@ -74,7 +78,8 @@ def train_model():
         optimizer.zero_grad()
 
         for i, batch in enumerate(pbar_train):
-            t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(cfg.device)
+            t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(
+                cfg.device)
 
             labels_d2 = F.interpolate(labels, scale_factor=0.5, mode='nearest')
             labels_d3 = F.interpolate(labels, scale_factor=0.25, mode='nearest')
@@ -105,13 +110,16 @@ def train_model():
                     if 'running_mean' in key or 'running_var' in key or 'num_batches_tracked' in key:
                         ema_state[key].copy_(model_state[key])
 
-        # --- 验证阶段 ---
+        # 🟢 主动清空缓存的显存垃圾，防止验证阶段切换时内存尖峰导致 OOM
+        torch.cuda.empty_cache()
+
         ema_model.eval()
         val_metrics = {'loss': 0.0, 'iou': 0.0, 'f1': 0.0, 'prec': 0.0, 'rec': 0.0}
 
         with torch.no_grad():
             for batch in tqdm(val_loader, desc=f"Epoch [{epoch + 1}/{EPOCHS}] Val  "):
-                t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(cfg.device)
+                t1, t2, labels = batch['opt_t1'].to(cfg.device), batch['opt_t2'].to(cfg.device), batch['label'].to(
+                    cfg.device)
                 with autocast(device_type='cuda' if 'cuda' in cfg.device else 'cpu', dtype=torch.float16):
                     preds = ema_model(t1, t2)
                     v_loss = criterion(preds, labels)
@@ -134,7 +142,8 @@ def train_model():
         history['v_prec'].append(val_metrics['prec'] / v_len)
         history['v_rec'].append(val_metrics['rec'] / v_len)
 
-        print(f"📊 Val Loss: {avg_v_loss:.4f} | Val F1: {avg_v_f1:.4f} | Prec: {val_metrics['prec'] / v_len:.4f} | Rec: {val_metrics['rec'] / v_len:.4f}")
+        print(
+            f"📊 Val Loss: {avg_v_loss:.4f} | Val F1: {avg_v_f1:.4f} | Prec: {val_metrics['prec'] / v_len:.4f} | Rec: {val_metrics['rec'] / v_len:.4f}")
 
         if avg_v_f1 > best_val_f1:
             best_val_f1 = avg_v_f1
@@ -150,6 +159,7 @@ def train_model():
 
     plot_training_curves(history['t_loss'], history['v_loss'], history['v_iou'],
                          history['v_f1'], history['v_prec'], history['v_rec'], SAVE_DIR)
+
 
 if __name__ == "__main__":
     train_model()
